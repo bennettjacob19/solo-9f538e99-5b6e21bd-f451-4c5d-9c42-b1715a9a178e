@@ -23,7 +23,7 @@ from . import __version__
 from .addressing import canonical_json, map_payload_hash, report_content_hash
 from .db import connect, init_db
 from .errors import ApiError, ConflictError, StaleRevisionError, api_error_handler, validation_error_handler
-from .grouping import build_groups, parse_load_tables, state_fingerprint
+from .grouping import build_groups, parse_load_tables, state_fingerprint_from_parts
 from .models import MapCreate, ReportCreate
 
 
@@ -78,6 +78,9 @@ app = FastAPI(
         "修订号单调递增，迟到的旧表返回 409 且不覆盖新版。\n"
         "3. `GET /api/groups` 在同一 SQLite 快照事务内按栈帧顺序解析 "
         "`(Build ID, 模块内偏移=地址-基址)`，整串相同归一组；任一帧定位不全的报告进入 `unresolved` 单列。\n"
+        "   可选 `min_processes` 门槛：同组内相同进程启动标识只算一个实例、报告仍逐份计数；"
+        "只有实例数达到门槛的组才返回（含逐帧明细），落选组不生成逐帧明细；"
+        "`summary` 仍按全库口径统计。\n"
         "4. 补交装载表或提交更高修订的更正表后，再次查询即按新表归组。"
     ),
     lifespan=lifespan,
@@ -372,17 +375,23 @@ def get_map(
 
 @app.get("/api/groups", tags=["归组"],
          summary="按当前同一状态计算分组、报告清单与计数")
-def get_groups(conn: sqlite3.Connection = Depends(get_conn)) -> Dict[str, Any]:
+def get_groups(
+    min_processes: Optional[int] = Query(
+        None,
+        ge=1,
+        description="可选门槛：每组最少的进程实例数（正整数）。同组内相同进程启动标识只算一个实例，"
+                    "报告仍逐份计数；省略时返回全部组（保持原行为）。",
+    ),
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> Dict[str, Any]:
     # 整个计算放在同一个只读快照事务里：报告与装载表在同一快照上读取，
     # 后续 Python 归组也基于这份快照，保证分组/清单/次数同源。
+    # 带门槛时两遍扫描都通过同一快照连接重新查询，第二遍不会看到并发写入。
     with transaction(conn, immediate=False):
-        report_rows = conn.execute(
-            """
-            SELECT report_id, process_start_id, frames_json, content_hash
-            FROM reports ORDER BY report_id
-            """
-        ).fetchall()
-
+        report_sql = (
+            "SELECT report_id, process_start_id, frames_json, content_hash "
+            "FROM reports ORDER BY report_id"
+        )
         map_rows = conn.execute(
             """
             SELECT mv.process_start_id, mv.revision, mv.modules_json, mv.payload_hash
@@ -394,32 +403,37 @@ def get_groups(conn: sqlite3.Connection = Depends(get_conn)) -> Dict[str, Any]:
             ORDER BY mv.process_start_id
             """
         ).fetchall()
-
-        reports = [
-            {
-                "report_id": r["report_id"],
-                "process_start_id": r["process_start_id"],
-                "frames": json.loads(r["frames_json"]),
-                "content_hash": r["content_hash"],
-            }
-            for r in report_rows
-        ]
         tables = parse_load_tables(map_rows)
-        grouping = build_groups(reports, tables)
-        fingerprint = state_fingerprint(reports, tables)
+
+        def reports_source() -> Iterator[Dict[str, Any]]:
+            """同一快照内从头读取报告行；每次调用产生新的游标。"""
+            for row in conn.execute(report_sql):
+                yield {
+                    "report_id": row["report_id"],
+                    "process_start_id": row["process_start_id"],
+                    "frames": json.loads(row["frames_json"]),
+                    "content_hash": row["content_hash"],
+                }
+
+        grouping = build_groups(reports_source, tables, min_processes=min_processes)
+        fingerprint = state_fingerprint_from_parts(grouping.pop("report_parts"), tables)
+        reports_total = grouping["summary"]["reports_total"]
         revisions = {pid: table.revision for pid, table in sorted(tables.items())}
 
-    return {
+    response: Dict[str, Any] = {
         "generated_at": _now_iso(),
         "state_fingerprint": fingerprint,
         "snapshot": {
             "read_consistency": "single_sqlite_snapshot_transaction",
-            "reports_total": len(reports),
+            "reports_total": reports_total,
             "map_processes": len(tables),
             "current_map_revisions": revisions,
         },
         **grouping,
     }
+    if min_processes is not None:
+        response["min_processes"] = min_processes
+    return response
 
 
 # ---------------------------------------------------------------------------

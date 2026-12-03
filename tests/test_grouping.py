@@ -183,5 +183,83 @@ class GroupingTests(unittest.TestCase):
         self.assertEqual(h1, h2)
 
 
+
+class ThresholdGroupingTests(unittest.TestCase):
+    """每组实例数门槛：同组内相同进程启动标识只算一个实例，报告仍逐份计数。"""
+
+    def setUp(self):
+        build = "a" * 40
+        libc = "c" * 40
+        self.app_base = {"P1": 0x1000, "P2": 0x2000, "P3": 0x3000}
+        self.libc_base = {pid: base + 0x8000 for pid, base in self.app_base.items()}
+        self.tables = {}
+        for pid in ("P1", "P2", "P3"):
+            self.tables[pid] = table(pid, 1, [
+                mod(build, self.app_base[pid], end=self.app_base[pid] + 0x1000, name="app"),
+                mod(libc, self.libc_base[pid], end=self.libc_base[pid] + 0x1000, name="libc.so.6"),
+            ])
+
+        def frames(pid: str, app_off: int) -> list:
+            return [self.app_base[pid] + app_off, self.libc_base[pid] + 0x123]
+
+        # 同一签名（app +0x123 / libc +0x123）：P1 两份、P2 一份；P3 另一签名
+        self.same_a1 = {"report_id": "r1", "process_start_id": "P1",
+                        "frames": frames("P1", 0x123), "content_hash": "h1"}
+        self.same_a2 = {"report_id": "r2", "process_start_id": "P1",
+                        "frames": frames("P1", 0x123), "content_hash": "h2"}
+        self.same_a3 = {"report_id": "r3", "process_start_id": "P2",
+                        "frames": frames("P2", 0x123), "content_hash": "h3"}
+        self.unique = {"report_id": "r4", "process_start_id": "P3",
+                       "frames": frames("P3", 0x124), "content_hash": "h4"}
+        self.reports = [self.same_a1, self.same_a2, self.same_a3, self.unique]
+
+    def test_omitted_returns_all_groups_and_details(self):
+        res = build_groups(self.reports, self.tables)
+        self.assertEqual(len(res["groups"]), 2)
+        self.assertTrue(all("resolved_frames" in r for g in res["groups"] for r in g["reports"]))
+        self.assertEqual(res["summary"]["groups_below_threshold"], 0)
+
+    def test_instance_dedup_but_reports_counted(self):
+        res = build_groups(lambda: iter(self.reports), self.tables, min_processes=2)
+        g = next(g for g in res["groups"] if g["report_count"] == 3)
+        self.assertEqual(g["process_count"], 2)          # P1/P2 两个实例（P1 两份报告）
+        self.assertEqual(g["report_count"], 3)           # 报告仍逐份计
+        self.assertEqual([r["report_id"] for r in g["reports"]], ["r1", "r2", "r3"])
+        self.assertEqual(len(res["groups"]), 1)          # 单实例组落选
+        self.assertEqual(res["summary"]["groups_total"], 2)
+        self.assertEqual(res["summary"]["groups_below_threshold"], 1)
+        # 全局汇总按全库
+        self.assertEqual(res["summary"]["reports_total"], 4)
+        self.assertEqual(res["summary"]["resolved_reports"], 4)
+
+    def test_dropped_group_has_no_frame_details(self):
+        res = build_groups(lambda: iter(self.reports), self.tables, min_processes=2)
+        gids = {g["group_id"] for g in res["groups"]}
+        for g in res["groups"]:
+            self.assertIn("resolved_frames", g["reports"][0])
+        # 落选组根本不出现在响应里
+        dropped_signature_id = build_groups(self.reports, self.tables)["groups"][0]["group_id"]
+        self.assertNotIn(dropped_signature_id, gids)
+
+    def test_unresolved_listed_and_global_summary(self):
+        reports = self.reports + [{
+            "report_id": "r5", "process_start_id": "P_NONE",
+            "frames": [0x9999], "content_hash": "h5"}]
+        res = build_groups(lambda: iter(reports), self.tables, min_processes=2)
+        self.assertEqual([u["report_id"] for u in res["unresolved"]], ["r5"])
+        self.assertEqual(res["summary"]["reports_total"], 5)
+        self.assertEqual(res["summary"]["unresolved_reports"], 1)
+        self.assertEqual(res["summary"]["resolved_reports"], 4)
+
+    def test_rejects_non_positive(self):
+        for bad in (0, -3, True, "2", 1.5):
+            with self.assertRaises(ValueError):
+                build_groups(self.reports, self.tables, min_processes=bad)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

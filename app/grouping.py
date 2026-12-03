@@ -9,21 +9,30 @@
 3. 全部栈帧都能定位时，以**有序的 (Build ID, 模块内偏移) 序列**作为整串签名；
    签名完全相同的报告归入同一组（与绝对地址、ASLR 基址无关）；
 4. 只要有任一栈帧无法定位（没有装载表 / 地址不在任何装载区间内），
-   该报告进入 ``unresolved``（定位不全）单列，并给出逐帧原因。
+   该报告进入 ``unresolved``（定位不全）单列，并给出逐帧原因；
+5. 可选门槛 ``min_processes``：同组内相同的 ``process_start_id`` 只算一个实例，
+   报告仍逐份计数；实例数未达门槛的组整体落选，不生成逐帧明细。
 
 本模块只做纯计算；数据快照由调用方（API 层）在同一个 SQLite 读事务中取出，
 因此一次查询里的分组、报告清单与计数天然来自同一状态。
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 from .addressing import canonical_json, format_address, normalize_build_id, sha256_hex
 
 # 无法定位的原因码
 REASON_NO_TABLE = "no_load_table"
 REASON_OUTSIDE_INTERVAL = "address_outside_load_interval"
+
+# 报告来源：可重复迭代的集合（如 list），或返回全新迭代器的工厂（如 SQL 分页流）。
+# 带门槛时应传工厂，保证两遍扫描各自从头读取同一快照。
+ReportSource = Union[
+    Iterable[Mapping[str, Any]],
+    Callable[[], Iterable[Mapping[str, Any]]],
+]
 
 
 @dataclass(frozen=True)
@@ -96,13 +105,29 @@ def resolve_frame(address: int, table: Optional[LoadTable]) -> Tuple[Optional[Mo
     return candidates[0], ""
 
 
+def _missing_frame(index: int, address: int, reason: str, process_start_id: str,
+                   table: Optional[LoadTable]) -> Dict[str, Any]:
+    return {
+        "frame_index": index,
+        "address": address,
+        "address_hex": format_address(address),
+        "reason": reason,
+        "detail": (
+            f"进程启动标识 {process_start_id} 没有已提交的装载表"
+            if reason == REASON_NO_TABLE
+            else f"地址 {format_address(address)} 不在修订 {table.revision if table else '?'} "
+            f"装载表的任何装载区间内"
+        ),
+    }
+
+
 def resolve_report(
     report_id: str,
     process_start_id: str,
     frames: Sequence[int],
     tables: Mapping[str, LoadTable],
 ) -> Dict[str, Any]:
-    """解析单份报告，返回可直接序列化的解析结果。
+    """解析单份报告，返回可直接序列化的完整解析结果。
 
     返回字典含：
     - ``all_resolved``：是否所有栈帧都定位成功；
@@ -119,18 +144,7 @@ def resolve_report(
         module, reason = resolve_frame(address, table)
         if module is None:
             missing_frames.append(
-                {
-                    "frame_index": index,
-                    "address": address,
-                    "address_hex": format_address(address),
-                    "reason": reason,
-                    "detail": (
-                        f"进程启动标识 {process_start_id} 没有已提交的装载表"
-                        if reason == REASON_NO_TABLE
-                        else f"地址 {format_address(address)} 不在修订 {table.revision if table else '?'} "
-                        f"装载表的任何装载区间内"
-                    ),
-                }
+                _missing_frame(index, address, reason, process_start_id, table)
             )
             continue
 
@@ -171,6 +185,41 @@ def resolve_report(
     }
 
 
+def _resolve_light(
+    process_start_id: str,
+    frames: Sequence[int],
+    tables: Mapping[str, LoadTable],
+) -> Tuple[Optional[LoadTable], List[Dict[str, Any]], Optional[List[Tuple[str, int]]]]:
+    """轻量解析：只产出组键所需的签名对，不构造逐帧明细。
+
+    返回 ``(table, missing_frames, signature_pairs)``；``signature_pairs`` 为
+    ``[(build_id, offset), ...]``，仅在所有帧都定位成功时非空（定位不全为 None）。
+    第一遍扫描只调用本函数，因此落选组不会留下任何逐帧字典或原始栈副本。
+    """
+    table = tables.get(process_start_id)
+    missing: List[Dict[str, Any]] = []
+    pairs: List[Tuple[str, int]] = []
+
+    for index, address in enumerate(frames):
+        module, reason = resolve_frame(address, table)
+        if module is None:
+            missing.append(_missing_frame(index, address, reason, process_start_id, table))
+            continue
+        pairs.append((module.build_id, module.offset_of(address)))
+
+    if missing:
+        return table, missing, None
+    return table, [], pairs
+
+
+def _signature_key_pairs(pairs: Sequence[Tuple[str, int]]) -> str:
+    return canonical_json([[build_id, int(offset)] for build_id, offset in pairs])
+
+
+def _group_id_pairs(pairs: Sequence[Tuple[str, int]]) -> str:
+    return "g-" + sha256_hex(_signature_key_pairs(pairs))[:12]
+
+
 def signature_key(signature: Sequence[Mapping[str, Any]]) -> str:
     """整串签名的稳定字符串（仅 Build ID 与模块内偏移，按帧顺序）。"""
     return canonical_json([[item["build_id"], int(item["offset"])] for item in signature])
@@ -181,21 +230,92 @@ def group_id_for(signature: Sequence[Mapping[str, Any]]) -> str:
     return "g-" + sha256_hex(signature_key(signature))[:12]
 
 
+def _iter_reports(source: ReportSource) -> Iterable[Mapping[str, Any]]:
+    if callable(source):
+        return source()
+    return source
+
+
 def build_groups(
-    reports: Sequence[Mapping[str, Any]],
+    reports: ReportSource,
     tables: Mapping[str, LoadTable],
+    min_processes: Optional[int] = None,
 ) -> Dict[str, Any]:
     """在给定快照（报告列表 + 当前装载表）上计算分组结果。
 
     ``reports`` 每项需含 ``report_id`` / ``process_start_id`` / ``frames``(int 列表)。
-    所有计数与清单都在本函数同一次计算中产生。
+
+    ``min_processes``（可选的每组最少进程实例数，正整数）：
+    - ``None``：保持原有行为，返回全部组且每组都带逐帧明细；
+    - 正整数：同组内相同的 ``process_start_id`` 只算一个实例，报告仍逐份计数；
+      只有实例数达到门槛的组才返回（附逐帧明细），落选组整体不返回。
+
+    带门槛时采用两遍流式扫描：第一遍只累计每组的报告数与（至多 min_processes 个）
+    进程实例集合，不构造逐帧明细、也不保留原始栈；第二遍重新逐份读取报告，只对
+    达标组生成完整清单与逐帧明细。两遍都基于调用方提供的同一快照。因此大量落选组
+    的内存开销只有一个计数与一个小集合，与栈帧长度和报告数不成正比。
+    两种模式都返回 ``groups``（入选组或全部组）、单列的 ``unresolved`` 与按全库口径
+    的 ``summary``。
+
+    注：若 ``reports`` 是一次性迭代器且需要门槛模式，请传工厂（可调用对象），
+    否则第二遍将读到空序列。
     """
+    if min_processes is not None and (
+        isinstance(min_processes, bool)
+        or not isinstance(min_processes, int)
+        or min_processes < 1
+    ):
+        raise ValueError("min_processes 必须是正整数")
+
+    if min_processes is None:
+        return _build_all_groups(reports, tables)
+    return _build_threshold_groups(reports, tables, min_processes)
+
+
+def _unresolved_entry(report: Mapping[str, Any], table_revision: Optional[int],
+                      missing: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    return {
+        "report_id": report["report_id"],
+        "process_start_id": report["process_start_id"],
+        "frames": report["frames"],
+        "frames_hex": [format_address(a) for a in report["frames"]],
+        "frame_count": len(report["frames"]),
+        "table_revision": table_revision,
+        "reason": (
+            REASON_NO_TABLE
+            if any(m["reason"] == REASON_NO_TABLE for m in missing)
+            else REASON_OUTSIDE_INTERVAL
+        ),
+        "missing_frames": list(missing),
+    }
+
+
+def _report_entry(result: Mapping[str, Any]) -> Dict[str, Any]:
+    return {
+        "report_id": result["report_id"],
+        "process_start_id": result["process_start_id"],
+        "frames": result["frames"],
+        "frames_hex": [format_address(a) for a in result["frames"]],
+        "frame_count": result["frame_count"],
+        "table_revision": result["table_revision"],
+        "resolved_frames": result["resolved_frames"],
+    }
+
+
+def _build_all_groups(
+    reports: ReportSource,
+    tables: Mapping[str, LoadTable],
+) -> Dict[str, Any]:
+    """原行为：全量归组，所有组都生成逐帧明细。"""
     grouped: Dict[str, Dict[str, Any]] = {}
     unresolved: List[Dict[str, Any]] = []
     resolved_count = 0
+    reports_total = 0
+    report_parts: List[Tuple[str, str]] = []
 
-    # 按报告号排序，保证输出顺序与组内清单顺序确定性。
-    for report in sorted(reports, key=lambda r: r["report_id"]):
+    for report in _iter_reports(reports):
+        reports_total += 1
+        report_parts.append((report["report_id"], report.get("content_hash", "")))
         result = resolve_report(
             report["report_id"],
             report["process_start_id"],
@@ -204,20 +324,7 @@ def build_groups(
         )
         if not result["all_resolved"]:
             unresolved.append(
-                {
-                    "report_id": result["report_id"],
-                    "process_start_id": result["process_start_id"],
-                    "frames": result["frames"],
-                    "frames_hex": [format_address(a) for a in result["frames"]],
-                    "frame_count": result["frame_count"],
-                    "table_revision": result["table_revision"],
-                    "reason": (
-                        REASON_NO_TABLE
-                        if any(m["reason"] == REASON_NO_TABLE for m in result["missing_frames"])
-                        else REASON_OUTSIDE_INTERVAL
-                    ),
-                    "missing_frames": result["missing_frames"],
-                }
+                _unresolved_entry(report, result["table_revision"], result["missing_frames"])
             )
             continue
 
@@ -233,17 +340,7 @@ def build_groups(
                 "reports": [],
             }
             grouped[gid] = group
-        group["reports"].append(
-            {
-                "report_id": result["report_id"],
-                "process_start_id": result["process_start_id"],
-                "frames": result["frames"],
-                "frames_hex": [format_address(a) for a in result["frames"]],
-                "frame_count": result["frame_count"],
-                "table_revision": result["table_revision"],
-                "resolved_frames": result["resolved_frames"],
-            }
-        )
+        group["reports"].append(_report_entry(result))
         group["report_count"] = len(group["reports"])
 
     groups = [grouped[gid] for gid in sorted(grouped)]
@@ -256,11 +353,132 @@ def build_groups(
         "groups": groups,
         "unresolved": unresolved,
         "summary": {
-            "reports_total": len(reports),
+            "reports_total": reports_total,
             "resolved_reports": resolved_count,
             "unresolved_reports": len(unresolved),
             "groups": len(groups),
+            "groups_total": len(groups),
+            "groups_below_threshold": 0,
         },
+        "report_parts": report_parts,
+    }
+
+
+@dataclass
+class _GroupScan:
+    """第一遍扫描的轻量统计：报告计数 + 最多 min_processes 个实例标识。"""
+
+    report_count: int = 0
+    instances: set = field(default_factory=set)
+
+
+def _build_threshold_groups(
+    reports: ReportSource,
+    tables: Mapping[str, LoadTable],
+    min_processes: int,
+) -> Dict[str, Any]:
+    """带实例数门槛的归组：两遍流式扫描，落选组不保留原始栈。"""
+    stats: Dict[str, _GroupScan] = {}
+    unresolved: List[Dict[str, Any]] = []
+    resolved_count = 0
+    reports_total = 0
+    report_parts: List[Tuple[str, str]] = []
+
+    # ---- 第一遍：只算组键、累计计数与实例集合（至多 min_processes 个标识）----
+    for report in _iter_reports(reports):
+        reports_total += 1
+        report_parts.append((report["report_id"], report.get("content_hash", "")))
+        table, missing, pairs = _resolve_light(
+            report["process_start_id"], report["frames"], tables
+        )
+        if pairs is None:
+            unresolved.append(
+                _unresolved_entry(
+                    report, table.revision if table is not None else None, missing
+                )
+            )
+            continue
+
+        resolved_count += 1
+        gid = _group_id_pairs(pairs)
+        entry = stats.get(gid)
+        if entry is None:
+            entry = _GroupScan()
+            stats[gid] = entry
+        entry.report_count += 1
+        # 达标判定只需知道“是否有至少 min_processes 个不同实例”，
+        # 因此集合大小封顶为 min_processes，落选组不会无限增长。
+        if len(entry.instances) < min_processes:
+            entry.instances.add(report["process_start_id"])
+
+    qualifying = sorted(
+        gid for gid, entry in stats.items() if len(entry.instances) >= min_processes
+    )
+    # 落选组的实例集合可以立刻释放：只保留组键与计数（不再需要）。
+    for gid, entry in stats.items():
+        if not (len(entry.instances) >= min_processes):
+            entry.instances = set()
+
+    # ---- 第二遍：仅对达标组生成完整清单、精确实例数与逐帧明细 ----
+    groups_dict: Dict[str, Dict[str, Any]] = {
+        gid: {
+            "group_id": gid,
+            "signature": [],
+            "signature_string": "",
+            "process_count": 0,
+            "report_count": 0,
+            "reports": [],
+        }
+        for gid in qualifying
+    }
+    exact_instances: Dict[str, set] = {gid: set() for gid in qualifying}
+
+    for report in _iter_reports(reports):
+        _table, _missing, pairs = _resolve_light(
+            report["process_start_id"], report["frames"], tables
+        )
+        if pairs is None:
+            continue
+        gid = _group_id_pairs(pairs)
+        group = groups_dict.get(gid)
+        if group is None:
+            continue
+
+        result = resolve_report(
+            report["report_id"],
+            report["process_start_id"],
+            report["frames"],
+            tables,
+        )
+        if not group["signature"]:
+            group["signature"] = result["signature"]
+            group["signature_string"] = signature_key(result["signature"])
+        group["reports"].append(_report_entry(result))
+        exact_instances[gid].add(result["process_start_id"])
+
+    for gid in qualifying:
+        group = groups_dict[gid]
+        group["reports"].sort(key=lambda r: r["report_id"])
+        group["report_count"] = len(group["reports"])
+        group["process_count"] = len(exact_instances[gid])
+
+    unresolved.sort(key=lambda r: r["report_id"])
+    groups_out = [groups_dict[gid] for gid in qualifying]
+
+    return {
+        "groups": groups_out,
+        "unresolved": unresolved,
+        "summary": {
+            # 全库口径：含落选组的全部报告都参与统计
+            "reports_total": reports_total,
+            "resolved_reports": resolved_count,
+            "unresolved_reports": len(unresolved),
+            # 只有达到门槛的组被返回；总数与落选数一并给出便于核对
+            "groups": len(groups_out),
+            "groups_total": len(stats),
+            "groups_below_threshold": len(stats) - len(groups_out),
+        },
+        "report_parts": report_parts,
     }
 
 
@@ -272,8 +490,16 @@ def state_fingerprint(reports: Sequence[Mapping[str, Any]], tables: Mapping[str,
     report_part = sorted(
         (r["report_id"], r.get("content_hash", "")) for r in reports
     )
+    return state_fingerprint_from_parts(report_part, tables)
+
+
+def state_fingerprint_from_parts(
+    report_parts: Iterable[Tuple[str, str]],
+    tables: Mapping[str, LoadTable],
+) -> str:
+    """与 :func:`state_fingerprint` 等价，但直接接收已流式收集的 (报告号, 内容哈希)。"""
     table_part = sorted(
         (pid, t.revision, sha256_hex(canonical_json([[m.build_id, m.base, m.start, m.end, m.name] for m in t.modules])))
         for pid, t in tables.items()
     )
-    return sha256_hex(canonical_json({"reports": report_part, "tables": table_part}))[:16]
+    return sha256_hex(canonical_json({"reports": sorted(report_parts), "tables": table_part}))[:16]

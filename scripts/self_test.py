@@ -170,6 +170,48 @@ def check_global_self_consistency(resp: dict) -> None:
           f"summary={raw_summary}")
 
 
+def scoped_view(resp: dict, prefix: str, run: str) -> Tuple[List[dict], List[dict], dict]:
+    """按报告号前缀切出某组场景的报告视图（组计数按过滤后的清单重算）。
+
+    与 ``scope_to_run`` 不同，本函数保留组内全部入选组（不做额外过滤）；
+    组的 ``process_count``/``report_count`` 按本场景报告重算，便于对门槛断言。
+    """
+    groups: List[dict] = []
+    for g in resp.get("groups", []):
+        my_reports = [r for r in g.get("reports", [])
+                      if r["report_id"].startswith(prefix) and run in r["report_id"]]
+        if my_reports:
+            gg = dict(g)
+            gg["reports"] = my_reports
+            gg["report_count"] = len(my_reports)
+            gg["process_count"] = len({r["process_start_id"] for r in my_reports})
+            groups.append(gg)
+    unresolved = [u for u in resp.get("unresolved", [])
+                  if u["report_id"].startswith(prefix) and run in u["report_id"]]
+    return groups, unresolved, {
+        "groups": len(groups),
+        "reports": sum(g["report_count"] for g in groups),
+        "unresolved": len(unresolved),
+    }
+
+
+def check_global_self_consistency_threshold(resp: dict) -> None:
+    """校验带门槛的全量响应：入选组/落选组与全库 summary 同源自洽。"""
+    raw_groups = resp.get("groups", [])
+    raw_unresolved = resp.get("unresolved", [])
+    s = resp.get("summary", {})
+    ok = all(g["report_count"] == len(g["reports"]) for g in raw_groups)
+    ok &= all(g["process_count"] >= resp.get("min_processes", 1) for g in raw_groups)
+    ok &= len(raw_groups) == s.get("groups")
+    ok &= (s.get("groups_total", 0) - s.get("groups_below_threshold", 0)) == len(raw_groups)
+    ok &= len(raw_unresolved) == s.get("unresolved_reports")
+    ok &= s.get("reports_total") == (s.get("resolved_reports", 0) + s.get("unresolved_reports", 0))
+    # 落选组仍有报告计入 resolved_reports（全库口径）
+    ok &= s.get("resolved_reports", 0) >= sum(g["report_count"] for g in raw_groups)
+    check("门槛响应自洽：入选组 count==清单长度、实例数≥门槛，全库 summary 一致", ok,
+          f"summary={s}")
+
+
 def section(title: str) -> None:
     print(f"\n=== {title} ===")
 
@@ -457,6 +499,138 @@ def main() -> int:
     revs = [v["revision"] for v in data.get("history", [])]
     check("装载表历史包含 rev2、rev1（倒序）",
           status == 200 and revs == [2, 1], f"revs={revs}")
+
+    # ---------- 8. 实例数门槛 min_processes ----------
+    section("8. GET /api/groups?min_processes= 每组最少进程实例数门槛")
+    # 用本轮唯一 Build ID 构造独立场景，避免与库里其它运行的同签名组互相合并：
+    #   T1 = 3 个实例（T-P1 两份、T-P2 一份、T-P3 一份）
+    #   T2 = 1 个实例（T-P4）
+    #   T3 = 2 个实例（T-P5、T-P5b）；另有一份定位不全报告。
+    tb_a = "d1" * 20 + RUN[-6:]
+    tb_b = "e2" * 20 + RUN[-6:]
+    tb_c = "f3" * 20 + RUN[-6:]
+    tb_d = "a4" * 20 + RUN[-6:]
+    t_app = 0x666000000000
+    t_mods = lambda build, name: module(build, t_app, 0x4000, name)  # noqa: E731
+    t_procs = {
+        "T-P1": tb_a, "T-P2": tb_a, "T-P3": tb_a,
+        "T-P4": tb_b, "T-P5": tb_c, "T-P5b": tb_c, "T-P9": tb_d,
+    }
+    for pid, build in t_procs.items():
+        status, data = call("POST", "/api/maps",
+                            map_body(f"{pid}-{RUN}", 1, [t_mods(build, "app")]))
+        check(f"门槛场景装载表 {pid} 接收",
+              status == 201 and data.get("status") == "accepted", f"status={status}")
+    t_reports = [
+        # T1：同一进程启动标识的两份报告 + 另外两个进程各一份 → 3 个实例、4 份报告
+        ("T-R1", "T-P1", 0x123),
+        ("T-R1b", "T-P1", 0x123),
+        ("T-R2", "T-P2", 0x123),
+        ("T-R3", "T-P3", 0x123),
+        ("T-R4", "T-P4", 0x124),     # T2 唯一实例（不同签名）
+        ("T-R5", "T-P5", 0x125),     # T3 实例 1
+        ("T-R6", "T-P5b", 0x125),    # T3 实例 2
+        ("T-R9", "T-P9", 0x999999),  # 第 0 帧在区间外 → 定位不全
+    ]
+    for rid, pid_suffix, off in t_reports:
+        status, data = call("POST", "/api/reports", report_body(
+            f"{rid}-{RUN}", f"{pid_suffix}-{RUN}", [t_app + off]))
+        check(f"门槛场景报告 {rid} 接收",
+              status == 201 and data.get("status") == "accepted", f"status={status}")
+
+    t_prefix = f"T-R"
+    t_run_groups, t_run_unresolved, _ = scoped_view(
+        call("GET", "/api/groups")[1], t_prefix, RUN
+    )
+    baseline_groups = call("GET", "/api/groups")[1]
+    check("门槛场景全量：3 个组（T1=4 份/3 实例、T2=1 份/1 实例、T3=2 份/2 实例）",
+          len(t_run_groups) == 3
+          and sorted(g["report_count"] for g in t_run_groups) == [1, 2, 4],
+          f"groups={[(g['group_id'], g['report_count']) for g in t_run_groups]}")
+    check("门槛场景全量：定位不全报告单列",
+          [u["report_id"] for u in t_run_unresolved] == [f"T-R9-{RUN}"],
+          f"unresolved={[u['report_id'] for u in t_run_unresolved]}")
+
+    status, m2_resp = call("GET", "/api/groups?min_processes=2")
+    check("门槛 2：GET /api/groups 200 且回显 min_processes",
+          status == 200 and m2_resp.get("min_processes") == 2, f"status={status}")
+    m2_groups, m2_un, _ = scoped_view(m2_resp, t_prefix, RUN)
+    check_global_self_consistency_threshold(m2_resp)
+    t1 = next((g for g in m2_groups if g["report_count"] == 4), None)
+    check("门槛 2：T1 入选，实例数=3（T-P1/T-P2/T-P3），报告仍逐份计数=4",
+          t1 is not None and t1["process_count"] == 3 and t1["report_count"] == 4,
+          f"t1={[(g['group_id'], g['report_count'], g['process_count']) for g in m2_groups]}")
+    check("门槛 2：同组内相同进程启动标识只算一个实例（T-P1 两份报告仍只算 1 个实例）",
+          t1 is not None and t1["process_count"] == len(
+              {r["process_start_id"] for r in t1["reports"]}),
+          f"process_count={t1.get('process_count') if t1 else None} "
+          f"reports={[r['process_start_id'] for r in t1['reports']] if t1 else None}")
+    t3 = next((g for g in m2_groups if g["report_count"] == 2), None)
+    check("门槛 2：T3 入选（2 个实例），实例数=2、报告数=2",
+          t3 is not None and t3["process_count"] == 2 and t3["report_count"] == 2,
+          f"groups={[(g['group_id'], g['report_count'], g['process_count']) for g in m2_groups]}")
+    check("门槛 2：T2（1 个实例）落选，不在响应中",
+          all(g["report_count"] != 1 for g in m2_groups),
+          f"groups={[(g['group_id'], g['report_count']) for g in m2_groups]}")
+    check("门槛 2：落选组不生成逐帧明细（响应中无任何单实例组）",
+          all("resolved_frames" in g["reports"][0] for g in m2_resp.get("groups", [])),
+          "")
+    check("门槛 2：定位不全报告仍单列（T-R9）",
+          [u["report_id"] for u in m2_un] == [f"T-R9-{RUN}"],
+          f"unresolved={[u['report_id'] for u in m2_un]}")
+    check("门槛 2：全局汇总按全库（reports_total/resolved/unresolved 与全量查询同口径）",
+          all(m2_resp.get("summary", {}).get(k) == baseline_groups.get("summary", {}).get(k)
+              for k in ("reports_total", "resolved_reports", "unresolved_reports")),
+          f"m2={m2_resp.get('summary')} base={baseline_groups.get('summary')}")
+
+    status, m3_resp = call("GET", "/api/groups?min_processes=3")
+    m3_groups, _m3_un, _ = scoped_view(m3_resp, t_prefix, RUN)
+    check("门槛 3：恰好 3 个实例的 T1 仍入选（边界含等于）",
+          status == 200 and len(m3_groups) == 1
+          and m3_groups[0]["report_count"] == 4 and m3_groups[0]["process_count"] == 3,
+          f"groups={[(g['report_count'], g['process_count']) for g in m3_groups]}")
+
+    status, m4_resp = call("GET", "/api/groups?min_processes=4")
+    t4_groups, _t4_un, _ = scoped_view(m4_resp, t_prefix, RUN)
+    check("门槛 4：本轮 3 个组全部实例数 < 4 → 全部落选，不返回任何本轮组",
+          status == 200 and t4_groups == [], f"groups={[g['group_id'] for g in t4_groups]}")
+    check("门槛 4：即使全部组落选，全局 summary 与 unresolved 仍按全库",
+          all(m4_resp.get("summary", {}).get(k) == baseline_groups.get("summary", {}).get(k)
+              for k in ("reports_total", "resolved_reports", "unresolved_reports"))
+          and len(m4_resp.get("unresolved", [])) == m4_resp.get("summary", {}).get("unresolved_reports"),
+          f"summary={m4_resp.get('summary')}")
+    check("门槛 4：summary 的全库组总数与落选数（groups_total - below = groups）",
+          (m4_resp.get("summary", {}).get("groups_total", 0)
+           - m4_resp.get("summary", {}).get("groups_below_threshold", 0))
+          == m4_resp.get("summary", {}).get("groups"),
+          f"summary={m4_resp.get('summary')}")
+
+    status, data = call("GET", "/api/groups?min_processes=1")
+    s1_groups, _s1_un, _ = scoped_view(data, t_prefix, RUN)
+    check("门槛 1 等价于不省略（本轮 3 个组全部入选）",
+          status == 200 and len(s1_groups) == 3
+          and len(data.get("groups", [])) == len(baseline_groups.get("groups", [])),
+          f"groups={len(s1_groups)} global={len(data.get('groups', []))}")
+
+    # 无写入：不同门槛查询不应改变状态指纹（同一状态判断/明细/修订号同源）
+    check("门槛查询与全量查询的 state_fingerprint 一致（同一份状态）",
+          m2_resp.get("state_fingerprint") == baseline_groups.get("state_fingerprint")
+          and m4_resp.get("state_fingerprint") == baseline_groups.get("state_fingerprint"),
+          f"base={baseline_groups.get('state_fingerprint')} "
+          f"m2={m2_resp.get('state_fingerprint')}")
+
+    status, data = call("GET", "/api/groups?min_processes=0")
+    check("非法门槛 0 → 422 validation_error",
+          status == 422 and data.get("error", {}).get("code") == "validation_error",
+          f"status={status} data={str(data)[:200]}")
+    status, data = call("GET", "/api/groups?min_processes=-7")
+    check("非法门槛 -7 → 422 validation_error",
+          status == 422 and data.get("error", {}).get("code") == "validation_error",
+          f"status={status}")
+    status, data = call("GET", "/api/groups?min_processes=abc")
+    check("非整数门槛 → 422 validation_error",
+          status == 422 and data.get("error", {}).get("code") == "validation_error",
+          f"status={status}")
 
     # ---------- 汇总 ----------
     total = len(checks)
